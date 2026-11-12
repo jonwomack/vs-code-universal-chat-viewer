@@ -2,6 +2,30 @@
 
 All notable changes to Cross-Workspace Chat Viewer are documented here.
 
+## 0.4.25 - 2026-11-11
+
+### Fixed
+
+- Copilot session-state chats created by VS Code agent-host sessions now
+  show the title VS Code shows, instead of the initial prompt. The title
+  lives in VS Code's native session databases
+  (`agentSessionData/*/session.db`, `session_metadata`): a transcript's
+  title is resolved from `customChatTitle:<peer-chat URI>` on its backing
+  chat (reached through the original session's `peerChatBacking` link) or
+  from a bare `customTitle` linked by `sdkSessionId`, taking precedence
+  over the transcript rename, `workspace.yaml` name, and first prompt.
+  Native databases are read read-only (`immutable=1`, SELECT only) from
+  the discovered VS Code user-data locations; missing or malformed native
+  metadata falls back to the previous title sources. A native title change
+  now invalidates the cached display/search title even when the transcript
+  file itself has not changed.
+- Investigated alias-aware deduplication of indexed sessions: the VS Code
+  chat history and Copilot session-state indexes have disjoint id spaces
+  (no shared session ids, no `sdkSessionId` link present in both), so no
+  sessions are merged or dropped. The native alias links are used for
+  title resolution only; transcript and backing-chat identities stay
+  separate.
+
 ## 0.4.24 - 2026-11-06
 
 ### Added

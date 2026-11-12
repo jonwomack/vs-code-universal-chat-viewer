@@ -20,6 +20,10 @@ const {
   defaultCopilotCliRoot,
   scanCopilotCliSessions
 } = require("./src/copilotCliStorage");
+const {
+  createNativeTitleResolver,
+  shouldRefreshForNativeTitle
+} = require("./src/nativeChatTitles");
 const { writeContinuationTranscript } = require("./src/chatContinuation");
 const {
   resolveInstalledProductCommand,
@@ -261,6 +265,7 @@ class ChatViewerProvider {
         )
       });
     };
+    const nativeTitles = this.nativeTitleResolver();
     const [vscodeResult, ...copilotResults] = await Promise.all([
       scanStorageRoots(roots, {
         shouldContinue: () => refreshVersion === this.refreshVersion,
@@ -268,7 +273,8 @@ class ChatViewerProvider {
       }),
       ...this.copilotSessionRoots().map((root) => scanCopilotCliSessions(root, {
         shouldContinue: () => refreshVersion === this.refreshVersion,
-        onSession
+        onSession,
+        nativeTitles
       }))
     ]);
     if (refreshVersion !== this.refreshVersion) {
@@ -393,6 +399,13 @@ class ChatViewerProvider {
     const configuration = vscode.workspace.getConfiguration(CONFIGURATION_SECTION);
     return [...new Set(configuration.get("copilotSessionRoots", [defaultCopilotCliRoot()])
       .map((root) => path.resolve(root.replace(/^~(?=$|[\\/])/, os.homedir()))))];
+  }
+
+  // One resolver per scan / reconciliation, so the native session databases
+  // are read once (batched) rather than once per session. Overridable for
+  // tests.
+  nativeTitleResolver() {
+    return createNativeTitleResolver();
   }
 
   loadCache() {
@@ -528,7 +541,60 @@ class ChatViewerProvider {
     return removed;
   }
 
+  // Re-resolves native VS Code titles for cached Copilot sessions. The
+  // transcript file's size / mtime does not move when VS Code renames a
+  // chat in its native session databases, so without this check a renamed
+  // title would stay stale in the cache indefinitely. A changed title
+  // triggers a full refresh; a changed fingerprint with the same title
+  // only updates the stored fingerprint.
+  async reconcileNativeTitles() {
+    const copilotSessions = this.sessions.filter(
+      (session) => session.sourceKind === "copilot-cli"
+    );
+    if (copilotSessions.length === 0) {
+      return;
+    }
+    let resolved;
+    try {
+      resolved = await this.nativeTitleResolver().resolveMany(
+        copilotSessions.flatMap((session) => [
+          session.id,
+          path.basename(path.dirname(session.filePath))
+        ])
+      );
+    } catch (error) {
+      this.output.appendLine(`Unable to check native chat titles: ${error.message}`);
+      return;
+    }
+    let fingerprintChanged = false;
+    for (const session of copilotSessions) {
+      const next = resolved.get(session.id)
+        || resolved.get(path.basename(path.dirname(session.filePath)));
+      if (!next) {
+        continue;
+      }
+      if (shouldRefreshForNativeTitle(session, next)) {
+        await this.refresh();
+        return;
+      }
+      if (
+        next.fingerprint
+        && next.fingerprint !== session.nativeTitleFingerprint
+      ) {
+        session.nativeTitle = next.title;
+        session.nativeTitleSource = next.source;
+        session.nativeTitleOrigin = next.origin;
+        session.nativeTitleFingerprint = next.fingerprint;
+        fingerprintChanged = true;
+      }
+    }
+    if (fingerprintChanged) {
+      await this.persistCache();
+    }
+  }
+
   async reconcileCache() {
+    await this.reconcileNativeTitles();
     const knownFiles = new Set(this.sessions.map((session) => session.filePath));
     await Promise.all(this.sessions.map(async (session) => {
       try {

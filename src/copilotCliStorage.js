@@ -5,6 +5,7 @@ const os = require("node:os");
 const path = require("node:path");
 const readline = require("node:readline");
 const { pathToFileURL } = require("node:url");
+const { createNativeTitleResolver } = require("./nativeChatTitles");
 
 function defaultCopilotCliRoot() {
   return path.join(os.homedir(), ".copilot", "session-state");
@@ -68,7 +69,7 @@ function truncate(value, maximum) {
     : normalized;
 }
 
-async function parseCopilotCliSession(sessionDirectory, stats) {
+async function parseCopilotCliSession(sessionDirectory, stats, options = {}) {
   const eventsPath = path.join(sessionDirectory, "events.jsonl");
   const metadata = await readMetadata(sessionDirectory);
   const messages = [];
@@ -159,8 +160,33 @@ async function parseCopilotCliSession(sessionDirectory, stats) {
   const workspaceExists = await pathExists(workspacePath);
   const workspaceName = workspacePath ? path.basename(workspacePath) : "No workspace";
   const createdAt = Date.parse(metadata.createdAt || "") || firstTimestamp || stats.birthtimeMs;
+  // VS Code's own title for an agent-host conversation lives in its native
+  // session databases, not in this transcript: see nativeChatTitles.js. It
+  // takes precedence over the transcript rename / workspace.yaml name /
+  // first prompt, matching what VS Code displays. Any failure resolves to
+  // no native title, preserving the previous behavior.
+  const nativeTitles = options.nativeTitles
+    || createNativeTitleResolver(options.nativeTitleOptions);
+  let nativeTitle;
+  try {
+    nativeTitle = await nativeTitles.resolve(id);
+    if (!nativeTitle?.title && path.basename(sessionDirectory) !== id) {
+      const byDirectory = await nativeTitles.resolve(path.basename(sessionDirectory));
+      if (byDirectory?.title) {
+        nativeTitle = byDirectory;
+      }
+    }
+  } catch {
+    nativeTitle = undefined;
+  }
+  // A native title is already normalized by the resolver, but a caller
+  // supplied resolver could return a blank one; never let whitespace win
+  // over the transcript fallbacks.
+  const nativeTitleText = typeof nativeTitle?.title === "string"
+    ? nativeTitle.title.trim()
+    : undefined;
   const title = truncate(
-    latestRenameTitle || metadata.name
+    nativeTitleText || latestRenameTitle || metadata.name
       || messages.find((message) => message.prompt.trim())?.prompt
       || "Untitled CLI chat",
     100
@@ -170,6 +196,10 @@ async function parseCopilotCliSession(sessionDirectory, stats) {
     key: `copilot-cli:${eventsPath}`,
     id,
     title,
+    nativeTitle: nativeTitleText || undefined,
+    nativeTitleSource: nativeTitle?.source,
+    nativeTitleOrigin: nativeTitle?.origin,
+    nativeTitleFingerprint: nativeTitle?.fingerprint,
     workspaceName,
     workspaceUri: workspacePath ? pathToFileURL(workspacePath).toString() : undefined,
     workspacePath,
@@ -231,6 +261,14 @@ async function scanCopilotCliSessions(root = defaultCopilotCliRoot(), options = 
   }
   candidates.sort((left, right) => right.stats.mtimeMs - left.stats.mtimeMs);
 
+  const nativeTitles = options.nativeTitles
+    || createNativeTitleResolver(options.nativeTitleOptions);
+  try {
+    await nativeTitles.resolveMany(candidates.map((candidate) => path.basename(candidate.sessionDirectory)));
+  } catch {
+    // Native titles are best-effort; the scan continues without them.
+  }
+
   const concurrency = Math.max(1, Math.min(options.concurrency || 4, candidates.length || 1));
   let nextIndex = 0;
   async function worker() {
@@ -240,7 +278,8 @@ async function scanCopilotCliSessions(root = defaultCopilotCliRoot(), options = 
       try {
         const session = await parseCopilotCliSession(
           candidate.sessionDirectory,
-          candidate.stats
+          candidate.stats,
+          { nativeTitles }
         );
         if (options.shouldContinue?.() === false) {
           continue;

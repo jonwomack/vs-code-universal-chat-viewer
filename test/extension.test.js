@@ -625,3 +625,173 @@ test("webview restores and saves the search query", async () => {
   assert.equal(search.value, "typed query");
   assert.equal(showEmpty.checked, false);
 });
+
+test("cached Copilot titles refresh when native titles change", async (t) => {
+  const copilotRoot = fs.mkdtempSync(path.join(os.tmpdir(), "viewer-native-cache-"));
+  const globalStoragePath = fs.mkdtempSync(path.join(os.tmpdir(), "viewer-native-storage-"));
+  t.after(() => {
+    fs.rmSync(copilotRoot, { recursive: true, force: true });
+    fs.rmSync(globalStoragePath, { recursive: true, force: true });
+  });
+  const sessionDirectory = path.join(copilotRoot, "session-1");
+  fs.mkdirSync(sessionDirectory);
+  fs.writeFileSync(
+    path.join(sessionDirectory, "workspace.yaml"),
+    ["id: session-1", "name: Original prompt title"].join("\n")
+  );
+  const eventsPath = path.join(sessionDirectory, "events.jsonl");
+  fs.writeFileSync(
+    eventsPath,
+    JSON.stringify({ type: "user.message", data: { content: "Original prompt title" } })
+  );
+  const stats = fs.statSync(eventsPath);
+
+  const { provider } = await activateViewer({}, {
+    configuration: { storageRoots: [], copilotSessionRoots: [copilotRoot] },
+    globalStoragePath
+  });
+  fs.writeFileSync(
+    path.join(globalStoragePath, "chat-viewer-cache.json"),
+    JSON.stringify({
+      version: 5,
+      roots: provider.storageRootsSignature(),
+      sessions: [{
+        key: `copilot-cli:${eventsPath}`,
+        id: "session-1",
+        title: "Original prompt title",
+        workspaceName: "copilotRoot",
+        workspacePath: copilotRoot,
+        workspaceFolders: [],
+        workspaceExists: true,
+        sourceProduct: "copilot-cli",
+        sourceLabel: "Copilot session history",
+        sourceKind: "copilot-cli",
+        canContinue: false,
+        storageDirectory: sessionDirectory,
+        filePath: eventsPath,
+        createdAt: stats.birthtimeMs,
+        modifiedAt: stats.mtimeMs,
+        fileSizeBytes: stats.size,
+        messageCount: 1,
+        responseCount: 0,
+        searchableText: "original prompt title",
+        messages: [{ prompt: "Original prompt title", response: "" }]
+      }],
+      workspaces: [],
+      activity: []
+    })
+  );
+
+  // The native title changes even though events.jsonl is untouched.
+  provider.nativeTitleResolver = () => ({
+    async resolve() {
+      return { title: "Native new title", source: "auto", fingerprint: "fp-new" };
+    },
+    async resolveMany(sessionIds) {
+      return new Map(sessionIds.map((id) => [
+        id,
+        { title: "Native new title", source: "auto", fingerprint: "fp-new" }
+      ]));
+    }
+  });
+
+  await provider.loadCache();
+  assert.equal(provider.sessions[0].title, "Original prompt title");
+  await provider.reconcileCache();
+  try {
+    assert.equal(provider.sessions[0].title, "Native new title");
+    assert.equal(provider.sessions[0].nativeTitleFingerprint, "fp-new");
+    const persisted = JSON.parse(
+      fs.readFileSync(path.join(globalStoragePath, "chat-viewer-cache.json"), "utf8")
+    );
+    assert.equal(persisted.sessions[0].title, "Native new title");
+  } finally {
+    for (const watcher of provider.watchers) {
+      watcher.close();
+    }
+  }
+});
+
+test("cached Copilot titles keep their fingerprint without a rescan", async (t) => {
+  const copilotRoot = fs.mkdtempSync(path.join(os.tmpdir(), "viewer-native-fp-"));
+  const globalStoragePath = fs.mkdtempSync(path.join(os.tmpdir(), "viewer-native-fp-storage-"));
+  t.after(() => {
+    fs.rmSync(copilotRoot, { recursive: true, force: true });
+    fs.rmSync(globalStoragePath, { recursive: true, force: true });
+  });
+  const sessionDirectory = path.join(copilotRoot, "session-1");
+  fs.mkdirSync(sessionDirectory);
+  fs.writeFileSync(
+    path.join(sessionDirectory, "workspace.yaml"),
+    ["id: session-1", "name: Original prompt title"].join("\n")
+  );
+  const eventsPath = path.join(sessionDirectory, "events.jsonl");
+  fs.writeFileSync(
+    eventsPath,
+    JSON.stringify({ type: "user.message", data: { content: "Original prompt title" } })
+  );
+  const stats = fs.statSync(eventsPath);
+
+  const { provider } = await activateViewer({}, {
+    configuration: { storageRoots: [], copilotSessionRoots: [copilotRoot] },
+    globalStoragePath
+  });
+  fs.writeFileSync(
+    path.join(globalStoragePath, "chat-viewer-cache.json"),
+    JSON.stringify({
+      version: 5,
+      roots: provider.storageRootsSignature(),
+      sessions: [{
+        key: `copilot-cli:${eventsPath}`,
+        id: "session-1",
+        title: "Native title",
+        nativeTitle: "Native title",
+        nativeTitleSource: "auto",
+        nativeTitleFingerprint: "fp-old",
+        workspaceName: "copilotRoot",
+        workspacePath: copilotRoot,
+        workspaceFolders: [],
+        workspaceExists: true,
+        sourceProduct: "copilot-cli",
+        sourceLabel: "Copilot session history",
+        sourceKind: "copilot-cli",
+        canContinue: false,
+        storageDirectory: sessionDirectory,
+        filePath: eventsPath,
+        createdAt: stats.birthtimeMs,
+        modifiedAt: stats.mtimeMs,
+        fileSizeBytes: stats.size,
+        messageCount: 1,
+        responseCount: 0,
+        searchableText: "native title",
+        messages: [{ prompt: "Original prompt title", response: "" }]
+      }],
+      workspaces: [],
+      activity: []
+    })
+  );
+
+  // Same title, new fingerprint (database touched, title unchanged).
+  provider.nativeTitleResolver = () => ({
+    async resolve() {
+      return { title: "Native title", source: "auto", fingerprint: "fp-new" };
+    },
+    async resolveMany(sessionIds) {
+      return new Map(sessionIds.map((id) => [
+        id,
+        { title: "Native title", source: "auto", fingerprint: "fp-new" }
+      ]));
+    }
+  });
+
+  await provider.loadCache();
+  await provider.reconcileCache();
+  try {
+    assert.equal(provider.sessions[0].title, "Native title");
+    assert.equal(provider.sessions[0].nativeTitleFingerprint, "fp-new");
+  } finally {
+    for (const watcher of provider.watchers) {
+      watcher.close();
+    }
+  }
+});
