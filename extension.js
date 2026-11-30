@@ -56,7 +56,7 @@ const PENDING_SESSION_KEY = "crossWorkspaceChatViewer.pendingSession";
 const LEGACY_PENDING_SESSION_KEY = "universalChatViewer.pendingSession";
 const PENDING_IMPORT_KEY = "crossWorkspaceChatViewer.pendingImport";
 const VIEW_STATE_KEY = "crossWorkspaceChatViewer.viewState";
-const VIEWER_CACHE_VERSION = 5;
+const VIEWER_CACHE_VERSION = 6;
 // Temp files from a crashed/killed write are swept on startup once they are
 // older than this; younger files may belong to another running VS Code window.
 const STALE_TEMP_AGE_MS = 60 * 60 * 1000;
@@ -250,8 +250,35 @@ class ChatViewerProvider {
       stable: currentProduct === "stable" || Boolean(resolveInstalledProductCommand("stable")),
       insiders: currentProduct === "insiders" || Boolean(resolveInstalledProductCommand("insiders"))
     };
+    // Deduplicate by stable session identity, never by title: the same
+    // session can be reached through overlapping scan roots (including a
+    // symlinked root, where the transcript path — and therefore the key —
+    // differs), and two different sessions can share a title. Identity is
+    // the transcript's own key plus, when present, its id within its
+    // source kind. The final list below applies the same filter, so a
+    // duplicate never reaches the webview, the cache, or the search index
+    // twice.
+    const seenSessionKeys = new Set();
+    const seenSessionIdentities = new Set();
+    const noteSession = (session) => {
+      const identity = sessionIdentity(session);
+      if (
+        seenSessionKeys.has(session.key)
+        || (identity && seenSessionIdentities.has(identity))
+      ) {
+        return false;
+      }
+      seenSessionKeys.add(session.key);
+      if (identity) {
+        seenSessionIdentities.add(identity);
+      }
+      return true;
+    };
     const onSession = async (session) => {
       if (refreshVersion !== this.refreshVersion) {
+        return;
+      }
+      if (!noteSession(session)) {
         return;
       }
       this.sessions.push(session);
@@ -280,8 +307,9 @@ class ChatViewerProvider {
     if (refreshVersion !== this.refreshVersion) {
       return;
     }
-    this.sessions = [...vscodeResult.sessions, ...copilotResults.flatMap((result) => result.sessions)]
-      .sort((left, right) => right.modifiedAt - left.modifiedAt);
+    this.sessions = deduplicateSessions(
+      [...vscodeResult.sessions, ...copilotResults.flatMap((result) => result.sessions)]
+    ).sort((left, right) => right.modifiedAt - left.modifiedAt);
     this.workspaces = vscodeResult.workspaces;
     for (const session of this.sessions) {
       if (this.pendingNewFiles.has(session.filePath)) {
@@ -892,6 +920,36 @@ class ChatViewerProvider {
     vscode.window.showErrorMessage(`Cross-Workspace Chat Viewer: ${error.message}`);
   }
 
+}
+
+// Stable identity of one indexed session within its source kind: the
+// session id VS Code / the Copilot client assigned it (for Copilot
+// session-state transcripts, the workspace.yaml id, falling back to the
+// session directory name). Titles are not identity — duplicate titles with
+// distinct ids are different sessions — and the transcript key alone is
+// not enough when overlapping roots reach the same session by different
+// path spellings. Sessions without an id fall back to key-only dedup.
+function sessionIdentity(session) {
+  if (!session || !session.id) {
+    return undefined;
+  }
+  return `${session.sourceKind || session.sourceProduct || "unknown"}:${session.id}`;
+}
+
+function deduplicateSessions(sessions) {
+  const keys = new Set();
+  const identities = new Set();
+  return sessions.filter((session) => {
+    const identity = sessionIdentity(session);
+    if (keys.has(session.key) || (identity && identities.has(identity))) {
+      return false;
+    }
+    keys.add(session.key);
+    if (identity) {
+      identities.add(identity);
+    }
+    return true;
+  });
 }
 
 function webviewSession(
@@ -1784,8 +1842,25 @@ function webviewHtml(webview) {
     }
 
     function searchable(session) {
-      return [session.title, session.workspaceName, session.sourceLabel, ...session.messages.flatMap(message => [message.prompt, message.response])]
+      // Delegated children are searched as their own sessions: by title
+      // (full or partial, case-insensitive), by the "delegated" marker, and
+      // by parent agent task id — without needing the parent chat open or
+      // even loaded. The list is flat, so a matching child is surfaced
+      // even when its parent would be nested or collapsed in VS Code.
+      return [session.title, session.workspaceName, session.sourceLabel, session.isDelegated ? "delegated" : "", ...(session.parentAgentTaskIds || []), ...session.messages.flatMap(message => [message.prompt, message.response])]
         .join("\\n").toLowerCase();
+    }
+
+    function delegatedLabel(session) {
+      if (!session.isDelegated) {
+        return "";
+      }
+      const tasks = session.parentAgentTaskIds || (session.parentAgentTaskId ? [session.parentAgentTaskId] : []);
+      if (tasks.length === 0) {
+        return " · Delegated";
+      }
+      const extra = tasks.length > 1 ? " (+" + (tasks.length - 1) + " more)" : "";
+      return " · Delegated · Parent task " + tasks[0] + extra;
     }
 
     function action(label, type, key, secondary = false) {
@@ -1973,7 +2048,7 @@ function webviewHtml(webview) {
         const meta = document.createElement("div");
         meta.className = "meta";
         const workspaceStatus = session.workspaceExists ? session.workspaceName : session.workspaceName + " (missing)";
-        meta.textContent = session.messageCount + " prompts · " + formatRelativeTime(session.modifiedAt) + " · " + session.sourceLabel + " · " + workspaceStatus;
+        meta.textContent = session.messageCount + " prompts · " + formatRelativeTime(session.modifiedAt) + " · " + session.sourceLabel + " · " + workspaceStatus + (session.isDelegated ? " · Delegated" : "");
         meta.title = formatDate(session.modifiedAt);
         card.append(titleRow, meta);
         card.addEventListener("click", () => openSession(session.key));
@@ -2001,7 +2076,7 @@ function webviewHtml(webview) {
       const meta = document.createElement("div");
       meta.className = "detail-meta";
       const workspaceStatus = session.workspaceExists ? session.workspaceName : session.workspaceName + " (missing)";
-      meta.textContent = session.messageCount + " prompts · " + formatRelativeTime(session.modifiedAt) + " · " + session.sourceLabel + " · " + workspaceStatus;
+      meta.textContent = session.messageCount + " prompts · " + formatRelativeTime(session.modifiedAt) + " · " + session.sourceLabel + " · " + workspaceStatus + delegatedLabel(session);
       meta.title = formatDate(session.modifiedAt);
 
       detailActions.replaceChildren();

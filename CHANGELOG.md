@@ -2,6 +2,49 @@
 
 All notable changes to Cross-Workspace Chat Viewer are documented here.
 
+## 0.4.26 - 2026-11-30
+
+### Fixed
+
+- Delegated (sub-agent) Copilot sessions are now discoverable by title.
+  Agent-host sessions write their task text into `workspace.yaml` as a YAML
+  block scalar (`name: |-` followed by indented lines), and the old
+  single-line metadata reader returned the block indicator (`"|-"`) as the
+  name. That placeholder became the displayed and searched title whenever
+  no native VS Code title resolved, so searching the real title found
+  nothing. `workspace.yaml` metadata is now parsed with literal (`|`) and
+  folded (`>`) block scalars, so the title is the full task text (for
+  example, "Delegated triage: stable #8 AzureUX-ARM PR 17872514 ...") and
+  full and partial, case-insensitive title searches match it.
+- Delegated sessions are now identified as their own results, labelled
+  **Delegated** in the list and detail views, with the parent agent task
+  ids from their `user.message` metadata (`parentAgentTaskId`) retained
+  and searchable. A matching delegated child is surfaced flat in the list
+  without opening or loading its parent chat, and selecting it opens its
+  own transcript (or continues it as a new chat from that transcript), not
+  its parent. Sessions with missing or stale parent metadata, or a
+  malformed neighbour transcript, still scan; one bad session no longer
+  hides the rest.
+- Scan results are deduplicated by stable session identity (transcript key
+  and session id within its source kind), never by title, so the same
+  session found through overlapping scan roots appears once, while
+  duplicate titles with distinct session ids stay separate.
+- The viewer cache version is bumped to 6, so cached sessions with the old
+  `"|-"` title (or without delegation metadata) are rescanned after the
+  upgrade instead of showing the stale title indefinitely.
+
+### Known limitations
+
+- In the reported repro, VS Code's own agent-host session listing did not
+  return the delegated child as a top-level session (neither a workspace
+  listing with archived sessions included, nor a direct lookup by the
+  `copilotcli:/<id>` URI), so the viewer cannot reopen a delegated child
+  in place through VS Code's native chat the way it can a top-level
+  native chat. The viewer keeps the established path for Copilot
+  session-state histories: a read-only transcript preview plus
+  **Continue as new chat** from that exact transcript. No top-level
+  session registration is fabricated for a delegated child.
+
 ## 0.4.25 - 2026-11-11
 
 ### Fixed

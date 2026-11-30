@@ -47,6 +47,12 @@ They open as a read-only transcript preview and support **Continue as new chat**
 **Copy transcript path**, and **Raw transcript**. Native import, workspace-copy,
 recovery, and optimization require VS Code's native transcript format.
 
+Delegated (sub-agent) Copilot sessions appear as their own results, labelled
+**Delegated** with their parent agent task retained, and are searchable by
+their full or partial title without opening the parent chat. Selecting one
+opens its own transcript; **Continue as new chat** continues from that
+transcript, not from its parent.
+
 Every result has a **Preview & actions** button, including when automatic native
 reopening is enabled and chat previews are otherwise disabled. In that preview,
 **Continue as new chat** writes a readable snapshot of the stored user/assistant

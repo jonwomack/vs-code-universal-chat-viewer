@@ -11,12 +11,8 @@ function defaultCopilotCliRoot() {
   return path.join(os.homedir(), ".copilot", "session-state");
 }
 
-function metadataValue(text, key) {
-  const match = text.match(new RegExp(`^${key}:\\s*(.*)$`, "m"));
-  if (!match) {
-    return undefined;
-  }
-  const value = match[1].trim();
+function parseScalarValue(rawValue) {
+  const value = rawValue.trim();
   if (!value) {
     return undefined;
   }
@@ -30,17 +26,111 @@ function metadataValue(text, key) {
   return value;
 }
 
+// Minimal parser for the flat subset of YAML that Copilot clients write
+// into workspace.yaml: top-level `key: value` lines plus literal (|) and
+// folded (>) block scalars. Agent-host sessions write long task text as a
+// block scalar:
+//
+//   name: |-
+//     Delegated triage: stable #8 AzureUX-ARM PR 17872514
+//
+//     Triage the stable branch PR and report back.
+//
+// A single-line regex over the raw text returns the block indicator ("|-")
+// as the value. That string is truthy, so it used to win over the first
+// prompt and become the displayed (and searched) title, making the session
+// unfindable by its real title whenever no native title resolved. Block
+// content is the indented lines that follow, de-indented by the first
+// content line's indent; a non-blank line at or below the key's indent
+// ends the block. Chomping follows YAML: "-" strips the trailing newline,
+// "+" keeps trailing blank lines, and the default clips to one newline.
+function parseWorkspaceYaml(text) {
+  const values = {};
+  const lines = text.split(/\r?\n/);
+  let index = 0;
+  while (index < lines.length) {
+    const line = lines[index];
+    index += 1;
+    if (!line.trim() || line.trimStart().startsWith("#")) {
+      continue;
+    }
+    const match = line.match(/^([A-Za-z0-9_-]+):(?:\s+(.*))?\s*$/);
+    if (!match) {
+      continue;
+    }
+    const [, key, rawValue] = match;
+    const value = (rawValue || "").trim();
+    const block = value.match(/^([|>])([+-]?)$/);
+    if (!block) {
+      const parsed = parseScalarValue(value);
+      if (parsed !== undefined) {
+        values[key] = parsed;
+      }
+      continue;
+    }
+    const [, style, chomping] = block;
+    const content = [];
+    let contentIndent;
+    let trailingBlanks = 0;
+    while (index < lines.length) {
+      const candidate = lines[index];
+      if (!candidate.trim()) {
+        content.push("");
+        trailingBlanks += 1;
+        index += 1;
+        continue;
+      }
+      const indent = candidate.match(/^( *)/)[1].length;
+      if (indent === 0) {
+        break;
+      }
+      if (contentIndent === undefined) {
+        contentIndent = indent;
+      }
+      if (indent < contentIndent) {
+        break;
+      }
+      trailingBlanks = 0;
+      content.push(candidate.slice(contentIndent));
+      index += 1;
+    }
+    while (content.length > 0 && content[content.length - 1] === "") {
+      content.pop();
+    }
+    let joined;
+    if (style === "|") {
+      joined = content.join("\n");
+    } else {
+      // Folded: a single newline between non-blank lines becomes a space;
+      // blank lines (paragraph breaks) keep their newlines.
+      joined = content.join("\n").replace(/([^\n])\n([^\n])/g, "$1 $2");
+    }
+    if (chomping === "-") {
+      values[key] = joined;
+    } else if (chomping === "+") {
+      values[key] = joined + "\n".repeat(trailingBlanks + 1);
+    } else {
+      values[key] = joined ? `${joined}\n` : "";
+    }
+  }
+  return values;
+}
+
 async function readMetadata(sessionDirectory) {
   try {
     const text = await fs.promises.readFile(
       path.join(sessionDirectory, "workspace.yaml"),
       "utf8"
     );
+    const values = parseWorkspaceYaml(text);
+    const textValue = (value) => (
+      typeof value === "string" && value.trim() ? value : undefined
+    );
     return {
-      id: metadataValue(text, "id"),
-      cwd: metadataValue(text, "cwd"),
-      name: metadataValue(text, "name"),
-      createdAt: metadataValue(text, "created_at")
+      id: textValue(values.id)?.trim(),
+      cwd: textValue(values.cwd)?.trim(),
+      name: textValue(values.name),
+      createdAt: textValue(values.createdAt)?.trim()
     };
   } catch (error) {
     if (error.code === "ENOENT") {
@@ -76,6 +166,26 @@ async function parseCopilotCliSession(sessionDirectory, stats, options = {}) {
   let firstTimestamp;
   let lineNumber = 0;
   let latestRenameTitle;
+  // A delegated (sub-agent) session records the parent agent task that
+  // delegated each turn in its user-message metadata
+  // (`data.parentAgentTaskId`). A session can be delegated repeatedly, so
+  // keep the distinct task ids in first-seen order; their presence is what
+  // marks the session as delegated. The task id is the only parent
+  // association the transcript itself carries — it is not a parent session
+  // id, and no parent session is fabricated from it.
+  const parentAgentTaskIds = [];
+  const seenParentAgentTaskIds = new Set();
+  const noteParentAgentTaskId = (value) => {
+    if (typeof value !== "string") {
+      return;
+    }
+    const taskId = value.trim();
+    if (!taskId || seenParentAgentTaskIds.has(taskId)) {
+      return;
+    }
+    seenParentAgentTaskIds.add(taskId);
+    parentAgentTaskIds.push(taskId);
+  };
   const lines = readline.createInterface({
     input: fs.createReadStream(eventsPath, { encoding: "utf8" }),
     crlfDelay: Infinity
@@ -92,6 +202,7 @@ async function parseCopilotCliSession(sessionDirectory, stats, options = {}) {
     } catch (error) {
       throw new Error(`invalid JSON on line ${lineNumber}: ${error.message}`);
     }
+    noteParentAgentTaskId(event.data?.parentAgentTaskId);
     if (!firstTimestamp && event.timestamp) {
       firstTimestamp = Date.parse(event.timestamp);
     }
@@ -212,6 +323,13 @@ async function parseCopilotCliSession(sessionDirectory, stats, options = {}) {
     sourceProduct: "copilot-cli",
     sourceLabel: "Copilot session history",
     sourceKind: "copilot-cli",
+    // Delegated children are real, persisted conversations, not top-level
+    // chats: surface them as their own results (never nested under, or
+    // replaced by, a parent) and keep the parent task association so a
+    // match stays findable without first opening the parent chat.
+    isDelegated: parentAgentTaskIds.length > 0,
+    parentAgentTaskId: parentAgentTaskIds[0],
+    parentAgentTaskIds,
     canContinue: false,
     storageDirectory: sessionDirectory,
     filePath: eventsPath,
@@ -224,6 +342,7 @@ async function parseCopilotCliSession(sessionDirectory, stats, options = {}) {
       title,
       workspaceName,
       "Copilot session history",
+      ...(parentAgentTaskIds.length > 0 ? ["delegated", ...parentAgentTaskIds] : []),
       ...messages.flatMap((message) => [message.prompt, message.response])
     ].filter(Boolean).join("\n").toLowerCase(),
     messages

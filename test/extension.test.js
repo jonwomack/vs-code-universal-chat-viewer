@@ -474,7 +474,7 @@ test("failed persistCache rename cleans up its temp file", async (t) => {
   assert.deepEqual(leftovers, []);
 });
 
-for (const version of [3, 4]) {
+for (const version of [3, 4, 5]) {
   test(`reparses unchanged Copilot histories when upgrading cache version ${version}`, async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "viewer-cache-upgrade-"));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -653,7 +653,7 @@ test("cached Copilot titles refresh when native titles change", async (t) => {
   fs.writeFileSync(
     path.join(globalStoragePath, "chat-viewer-cache.json"),
     JSON.stringify({
-      version: 5,
+      version: 6, // Must match VIEWER_CACHE_VERSION in extension.js.
       roots: provider.storageRootsSignature(),
       sessions: [{
         key: `copilot-cli:${eventsPath}`,
@@ -739,7 +739,7 @@ test("cached Copilot titles keep their fingerprint without a rescan", async (t) 
   fs.writeFileSync(
     path.join(globalStoragePath, "chat-viewer-cache.json"),
     JSON.stringify({
-      version: 5,
+      version: 6, // Must match VIEWER_CACHE_VERSION in extension.js.
       roots: provider.storageRootsSignature(),
       sessions: [{
         key: `copilot-cli:${eventsPath}`,
@@ -794,4 +794,304 @@ test("cached Copilot titles keep their fingerprint without a rescan", async (t) 
       watcher.close();
     }
   }
+});
+
+// Delegated-chat regression tests: a persisted delegated child must be
+// findable by its title without opening (or even loading) its parent, be
+// labelled as delegated with its parent task retained, open its own
+// transcript, and never duplicate when several roots find it.
+
+function delegatedCopilotRoot(t, rootName = "viewer-delegated-") {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), rootName));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const copilotRoot = path.join(root, "copilot");
+  const sessionDirectory = path.join(
+    copilotRoot,
+    "69a70cc3-6288-49d4-905a-d3fa00a504cb"
+  );
+  fs.mkdirSync(sessionDirectory, { recursive: true });
+  fs.writeFileSync(path.join(sessionDirectory, "workspace.yaml"), [
+    "id: 69a70cc3-6288-49d4-905a-d3fa00a504cb",
+    "cwd: /tmp/AzureUX-ARM",
+    "client_name: vscode-agent-host",
+    "name: |-",
+    "  Delegated triage: stable #8 AzureUX-ARM PR 17872514",
+    "",
+    "  Triage the stable branch PR and report back.",
+    "created_at: 2026-11-30T10:00:00.000Z"
+  ].join("\n"));
+  const eventsPath = path.join(sessionDirectory, "events.jsonl");
+  fs.writeFileSync(eventsPath, [
+    JSON.stringify({
+      type: "user.message",
+      data: {
+        content: "Please triage PR 17872514 on the stable branch.",
+        parentAgentTaskId: "task-1"
+      },
+      timestamp: "2026-11-30T10:00:00.000Z"
+    }),
+    JSON.stringify({
+      type: "assistant.message",
+      data: { content: "Triaged." },
+      timestamp: "2026-11-30T10:00:01.000Z"
+    }),
+    JSON.stringify({
+      type: "user.message",
+      data: {
+        content: "Follow-up for PR 17872514.",
+        parentAgentTaskId: "task-2"
+      },
+      timestamp: "2026-11-30T10:01:00.000Z"
+    })
+  ].join("\n"));
+  return { root, copilotRoot, sessionDirectory, eventsPath };
+}
+
+test("webview finds a delegated child by title without its parent loaded", async () => {
+  const { provider } = await activateViewer();
+  const webview = {
+    cspSource: "vscode-webview:",
+    onDidReceiveMessage() {}
+  };
+  provider.resolveWebviewView({ webview });
+
+  function element() {
+    return {
+      value: "",
+      checked: false,
+      scrollTop: 0,
+      children: [],
+      listeners: {},
+      append(...children) { this.children.push(...children); },
+      replaceChildren(...children) { this.children = children; },
+      addEventListener(name, callback) { this.listeners[name] = callback; },
+      querySelector() { return undefined; },
+      scrollIntoView() {}
+    };
+  }
+  const elements = new Map(
+    ["search", "showEmpty", "sessions", "summary", "listHeader",
+      "detailHeader", "detailActions", "back"].map((id) => [id, element()])
+  );
+  const messages = [];
+  let onMessage;
+  const script = webview.html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1];
+  vm.runInNewContext(script, {
+    acquireVsCodeApi: () => ({ postMessage: (message) => messages.push(message) }),
+    document: {
+      getElementById: (id) => {
+        assert.ok(elements.has(id), `Unexpected UI element: ${id}`);
+        return elements.get(id);
+      },
+      createElement: element,
+      addEventListener() {}
+    },
+    window: { addEventListener: (_, callback) => { onMessage = callback; } },
+    requestAnimationFrame: (callback) => callback(),
+    setTimeout: (callback) => callback()
+  });
+  const search = elements.get("search");
+  const container = elements.get("sessions");
+  const cardMeta = (index) =>
+    container.children[index].children[0].children[1].textContent;
+  const cardTitle = (index) =>
+    container.children[index].children[0].children[0].children[0].textContent;
+  const searchFor = (query) => {
+    search.value = query;
+    search.listeners.input();
+  };
+
+  // Only the delegated child and one unrelated top-level chat are loaded;
+  // no parent chat exists anywhere in this snapshot.
+  onMessage({ data: {
+    type: "snapshot",
+    sessions: [
+      {
+        key: "delegated",
+        id: "69a70cc3-6288-49d4-905a-d3fa00a504cb",
+        title: "Delegated triage: stable #8 AzureUX-ARM PR 17872514 Triage the stable branch PR and report back.",
+        sourceLabel: "Copilot session history",
+        workspaceName: "AzureUX-ARM",
+        workspaceExists: true,
+        sourceKind: "copilot-cli",
+        canContinue: false,
+        isDelegated: true,
+        parentAgentTaskId: "task-1",
+        parentAgentTaskIds: ["task-1", "task-2"],
+        messageCount: 2,
+        modifiedAt: Date.now(),
+        messages: [{ prompt: "Please triage PR 17872514 on the stable branch.", response: "Triaged." }]
+      },
+      {
+        key: "top",
+        id: "top-level-chat",
+        title: "Unrelated top-level chat",
+        sourceLabel: "VS Code",
+        workspaceName: "Other project",
+        workspaceExists: true,
+        messageCount: 1,
+        modifiedAt: Date.now() - 60000,
+        messages: [{ prompt: "Something else entirely", response: "Reply." }]
+      }
+    ]
+  } });
+  assert.equal(container.children.length, 2);
+  assert.match(cardMeta(0), /Delegated/);
+  assert.doesNotMatch(cardMeta(1), /Delegated/);
+
+  searchFor("delegated triage");
+  assert.equal(container.children.length, 1);
+  assert.equal(cardTitle(0), "Delegated triage: stable #8 AzureUX-ARM PR 17872514 Triage the stable branch PR and report back.");
+
+  searchFor("DELEGATED TRIAGE");
+  assert.equal(container.children.length, 1);
+
+  searchFor("stable #8");
+  assert.equal(container.children.length, 1);
+
+  searchFor("task-1");
+  assert.equal(container.children.length, 1);
+
+  searchFor("azureux-arm");
+  assert.equal(container.children.length, 1);
+
+  searchFor("top-level");
+  assert.equal(container.children.length, 1);
+  assert.equal(cardTitle(0), "Unrelated top-level chat");
+
+  searchFor("zzz-no-match");
+  assert.equal(container.children[0].textContent, "No chats match this search.");
+
+  searchFor("");
+  assert.equal(container.children.length, 2);
+
+  // Selecting the delegated result opens its own transcript detail, with
+  // the parent task retained — not the parent chat, and not an empty chat.
+  container.children[0].children[0].listeners.click();
+  assert.equal(messages.at(-1).type, "selectSession");
+  assert.equal(messages.at(-1).key, "delegated");
+  assert.equal(elements.get("detailHeader").hidden, false);
+  assert.match(container.children[1].textContent, /Delegated/);
+  assert.match(container.children[1].textContent, /task-1/);
+  assert.match(container.children.at(-1).children[1].textContent, /Triaged\./);
+});
+
+test("does not duplicate a delegated session found through overlapping roots", async (t) => {
+  const { root, copilotRoot, sessionDirectory } = delegatedCopilotRoot(t, "viewer-dedup-");
+  const aliasRoot = path.join(root, "copilot-alias");
+  try {
+    fs.symlinkSync(copilotRoot, aliasRoot, "dir");
+  } catch {
+    t.skip("symlinks are unavailable in this environment");
+    return;
+  }
+  const { provider } = await activateViewer({}, {
+    configuration: {
+      storageRoots: [],
+      copilotSessionRoots: [copilotRoot, aliasRoot],
+      additionalStorageRoots: []
+    },
+    globalStoragePath: path.join(root, "storage")
+  });
+  t.after(() => provider.dispose());
+  // Copy into this realm first: the provider runs in a vm context, so its
+  // arrays fail a strict deepEqual against literals from this file.
+  assert.deepEqual(
+    [...provider.copilotSessionRoots()].sort(),
+    [copilotRoot, aliasRoot].sort()
+  );
+  await provider.scan();
+  assert.equal(provider.sessions.length, 1);
+  assert.equal(provider.sessions[0].id, "69a70cc3-6288-49d4-905a-d3fa00a504cb");
+  assert.equal(provider.sessions[0].isDelegated, true);
+  assert.ok(provider.sessions[0].title.startsWith("Delegated triage: stable #8"));
+  assert.ok(fs.existsSync(sessionDirectory));
+});
+
+test("rescans a stale '|-' title cached under cache version 5", async (t) => {
+  const { root, copilotRoot } = delegatedCopilotRoot(t, "viewer-stale-title-");
+  const options = {
+    globalStoragePath: path.join(root, "storage"),
+    configuration: { storageRoots: [], copilotSessionRoots: [copilotRoot] }
+  };
+  const initial = await activateViewer({}, options);
+  t.after(() => initial.provider.dispose());
+  await initial.provider.scan();
+  assert.equal(initial.provider.sessions.length, 1);
+  assert.ok(initial.provider.sessions[0].title.startsWith("Delegated triage: stable #8"));
+  const cachePath = initial.provider.cachePath;
+  const stored = JSON.parse(fs.readFileSync(cachePath, "utf8"));
+  stored.version = 5;
+  stored.sessions[0].title = "|-";
+  stored.sessions[0].searchableText = "|-";
+  delete stored.sessions[0].isDelegated;
+  delete stored.sessions[0].parentAgentTaskIds;
+  fs.writeFileSync(cachePath, JSON.stringify(stored));
+  initial.provider.dispose();
+
+  const upgraded = await activateViewer({}, options);
+  t.after(() => upgraded.provider.dispose());
+  await upgraded.provider.loadCache();
+  assert.equal(upgraded.provider.hasLoaded, false);
+  await upgraded.provider.handleMessage({ type: "ready" });
+
+  assert.equal(upgraded.provider.sessions.length, 1);
+  assert.ok(upgraded.provider.sessions[0].title.startsWith("Delegated triage: stable #8"));
+  assert.equal(upgraded.provider.sessions[0].isDelegated, true);
+  assert.deepEqual(upgraded.provider.sessions[0].parentAgentTaskIds, ["task-1", "task-2"]);
+  const persisted = JSON.parse(fs.readFileSync(cachePath, "utf8"));
+  assert.equal(persisted.version, 6);
+  assert.ok(persisted.sessions[0].title.startsWith("Delegated triage: stable #8"));
+});
+
+test("a delegated session survives extension reload from the cache", async (t) => {
+  const { root, copilotRoot } = delegatedCopilotRoot(t, "viewer-reload-");
+  const options = {
+    globalStoragePath: path.join(root, "storage"),
+    configuration: { storageRoots: [], copilotSessionRoots: [copilotRoot] }
+  };
+  const first = await activateViewer({}, options);
+  t.after(() => first.provider.dispose());
+  await first.provider.scan();
+  assert.equal(first.provider.sessions.length, 1);
+  first.provider.dispose();
+
+  const second = await activateViewer({}, options);
+  t.after(() => second.provider.dispose());
+  await second.provider.loadCache();
+  assert.equal(second.provider.hasLoaded, true);
+  assert.equal(second.provider.sessions.length, 1);
+  assert.equal(second.provider.sessions[0].isDelegated, true);
+  assert.deepEqual(
+    [...second.provider.sessions[0].parentAgentTaskIds],
+    ["task-1", "task-2"]
+  );
+  assert.ok(second.provider.sessions[0].title.startsWith("Delegated triage: stable #8"));
+});
+
+test("continuing a delegated chat as new attaches its own transcript", async (t) => {
+  const { root, eventsPath } = delegatedCopilotRoot(t, "viewer-continue-delegated-");
+  const { provider, executed, errors } = await activateViewer({}, {
+    globalStoragePath: path.join(root, "storage")
+  });
+  t.after(() => provider.dispose());
+  provider.sessions = [{
+    key: `copilot-cli:${eventsPath}`,
+    filePath: eventsPath,
+    sourceKind: "copilot-cli",
+    canContinue: false
+  }];
+  await provider.handleMessage({
+    type: "continueAsNew",
+    key: `copilot-cli:${eventsPath}`
+  });
+  assert.deepEqual(executed.map(([command]) => command), [
+    "workbench.action.chat.newLocalChat",
+    "workbench.action.chat.open"
+  ]);
+  const attached = fs.readFileSync(executed[1][1].attachFiles[0].fsPath, "utf8");
+  assert.match(attached, /Delegated triage: stable #8 AzureUX-ARM PR 17872514/);
+  assert.match(attached, /Please triage PR 17872514 on the stable branch\./);
+  assert.match(attached, /Triaged\./);
+  assert.deepEqual(errors, []);
 });
