@@ -2,6 +2,24 @@
 
 All notable changes to Cross-Workspace Chat Viewer are documented here.
 
+## 0.4.27 - 2026-11-30
+
+### Fixed
+
+- Delegated Copilot sessions now show the title VS Code itself displays,
+  instead of the stored task text. VS Code keeps that title in its native
+  session databases (`agentSessionData/*/session.db`), and the viewer could
+  only read those databases through the `sqlite3` command-line tool — which
+  Windows does not ship, so on Windows the viewer fell back to the
+  `workspace.yaml` task text (for example, "Delegated triage: stable #8
+  AzureUX-ARM PR 17872514 ...") even though VS Code showed a real title
+  such as "PR #8 — Hamid feedback and Wednesday prep". The viewer now
+  bundles a pure-JavaScript SQLite reader (sql.js) as a fallback when the
+  `sqlite3` CLI is unavailable; the CLI stays the primary reader wherever
+  it exists. The native title still takes precedence, and the stored task
+  text and rename stay searchable alongside it, so a chat remains findable
+  by either its real title or its task text.
+
 ## 0.4.26 - 2026-11-30
 
 ### Fixed

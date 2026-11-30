@@ -46,12 +46,18 @@
 // alias links above are used for title resolution only, never to merge or
 // drop an indexed session.
 //
-// Reads are strictly read-only: the sqlite3 CLI is invoked with an
-// immutable=1 URI and only SELECT statements, so it never creates -shm /
-// -wal sidecar files next to VS Code's live databases and never writes.
-// One caveat of immutable reads is that a title VS Code has only just
-// written (still in the database's WAL, uncheckpointed) may not be visible
-// until VS Code checkpoints; the next refresh then picks it up. Any failure
+// Reads are strictly read-only. The primary reader is the sqlite3 CLI,
+// invoked with an immutable=1 URI and only SELECT statements, so it never
+// creates -shm / -wal sidecar files next to VS Code's live databases and
+// never writes. When the CLI is unavailable (notably Windows, which ships
+// no sqlite3 executable), the reader falls back to a bundled pure-JavaScript
+// SQLite implementation (sql.js, WebAssembly) that reads each database file
+// into memory and runs the same SELECT. The fallback is only used when a
+// CLI batch returns nothing at all, and once it has produced a title the
+// resolver keeps using it instead of spawning a missing CLI on every scan.
+// One caveat of both readers is that a title VS Code has only just written
+// (still in the database's WAL, uncheckpointed) may not be visible until VS
+// Code checkpoints; the next refresh then picks it up. Any failure
 // (sqlite3 missing, corrupt or locked database, malformed metadata) resolves
 // to "no native title" so existing transcript-based titles keep working.
 
@@ -271,6 +277,55 @@ async function readSessionMetadataBatch(dbPaths, options = {}) {
   return results;
 }
 
+// Pure-JavaScript reader for environments without the sqlite3 CLI. Reads
+// each database file into memory with sql.js (WebAssembly) and runs the
+// same SELECT as the CLI batch. Returns Map<dbPath, Map<key, value> |
+// undefined>; a path maps to undefined when it could not be read (missing
+// file, missing table, corrupt file, sql.js unavailable). Never throws.
+async function readSessionMetadataViaSqlJs(dbPaths, options = {}) {
+  const unique = [...new Set(dbPaths.filter(Boolean))];
+  const results = new Map(unique.map((dbPath) => [dbPath, undefined]));
+  if (unique.length === 0) {
+    return results;
+  }
+  let SQL;
+  try {
+    const initSqlJs = options.initSqlJs || require("sql.js");
+    SQL = await initSqlJs({
+      locateFile: (file) => path.join(__dirname, "..", "node_modules", "sql.js", "dist", file)
+    });
+  } catch {
+    return results;
+  }
+  for (const dbPath of unique) {
+    let db;
+    try {
+      const bytes = fs.readFileSync(dbPath);
+      db = new SQL.Database(bytes);
+      const execResult = db.exec("SELECT key, value FROM session_metadata");
+      if (execResult.length > 0) {
+        const metadata = new Map();
+        for (const row of execResult[0].values) {
+          const [key, value] = row;
+          if (typeof key === "string") {
+            metadata.set(key, value == null ? "" : String(value));
+          }
+        }
+        results.set(dbPath, metadata);
+      }
+    } catch {
+      // Unreadable or corrupt database: stays undefined.
+    } finally {
+      try {
+        if (db) {
+          db.close();
+        }
+      } catch {}
+    }
+  }
+  return results;
+}
+
 function fingerprintFor(title, source, dbStates) {
   const fingerprint = crypto.createHash("sha1").update(JSON.stringify({
     title: title || undefined,
@@ -308,9 +363,14 @@ class NativeTitleResolver {
   constructor(options = {}) {
     this.userDataRoots = options.userDataRoots || defaultUserDataRoots();
     this.readMetadata = options.readMetadata || null;
+    this.cliReader = options.cliReader || null;
+    this.wasmReader = options.wasmReader || null;
     this.sqlite3Path = options.sqlite3Path || "sqlite3";
     this.timeoutMs = options.timeoutMs || SQLITE_TIMEOUT_MS;
     this.spawnFn = options.spawnFn || spawn;
+    // True once the pure-JS reader has produced a title after the CLI
+    // produced nothing: later batches skip the (missing) CLI entirely.
+    this.wasmOnly = false;
     // dbPath -> { exists, mtimeMs, size, metadata: Map | undefined }
     this.dbStates = new Map();
     // agentSessionData dir -> [entry names], cached per resolver lifetime
@@ -374,6 +434,57 @@ class NativeTitleResolver {
     ));
   }
 
+  // One metadata batch through the pure-JS reader. Never throws.
+  async readViaWasm(dbPaths) {
+    try {
+      const read = this.wasmReader
+        ? await this.wasmReader(dbPaths)
+        : await readSessionMetadataViaSqlJs(dbPaths);
+      return read instanceof Map ? read : new Map();
+    } catch {
+      return new Map();
+    }
+  }
+
+  // One metadata batch: the sqlite3 CLI first, falling back to the bundled
+  // pure-JS reader when the CLI returns nothing at all for every database
+  // (the usual sign the CLI is missing, e.g. on Windows). A batch that
+  // returns even one database through the CLI never touches the fallback,
+  // so platforms with a working CLI keep their existing behavior exactly.
+  // Once the fallback has produced a title, later batches skip the CLI.
+  async readBatch(dbPaths) {
+    if (this.wasmOnly) {
+      return this.readViaWasm(dbPaths);
+    }
+    let read;
+    try {
+      read = this.cliReader
+        ? await this.cliReader(dbPaths, {
+          sqlite3Path: this.sqlite3Path,
+          timeoutMs: this.timeoutMs,
+          spawnFn: this.spawnFn
+        })
+        : await readSessionMetadataBatch(dbPaths, {
+          sqlite3Path: this.sqlite3Path,
+          timeoutMs: this.timeoutMs,
+          spawnFn: this.spawnFn
+        });
+    } catch {
+      read = new Map();
+    }
+    if (!(read instanceof Map)) {
+      read = new Map();
+    }
+    if (dbPaths.every((dbPath) => read.get(dbPath) === undefined)) {
+      const wasmRead = await this.readViaWasm(dbPaths);
+      if (dbPaths.some((dbPath) => wasmRead.get(dbPath) !== undefined)) {
+        this.wasmOnly = true;
+        return wasmRead;
+      }
+    }
+    return read;
+  }
+
   async loadDbs(dbPaths) {
     const unique = [...new Set(dbPaths.filter(Boolean))];
     const states = new Map();
@@ -409,11 +520,7 @@ class NativeTitleResolver {
       try {
         read = this.readMetadata
           ? await this.readMetadata(toRead)
-          : await readSessionMetadataBatch(toRead, {
-            sqlite3Path: this.sqlite3Path,
-            timeoutMs: this.timeoutMs,
-            spawnFn: this.spawnFn
-          });
+          : await this.readBatch(toRead);
       } catch {
         read = new Map();
       }
@@ -422,8 +529,8 @@ class NativeTitleResolver {
         state.metadata = read instanceof Map ? read.get(dbPath) : undefined;
       }
       if (!this.readMetadata && toRead.every((dbPath) => states.get(dbPath).metadata === undefined)) {
-        // A batch that returns nothing at all usually means sqlite3 is
-        // unavailable; do not keep spawning it for this resolver.
+        // A batch that returns nothing at all through either reader usually
+        // means no SQLite access is available; do not keep probing.
         this.sqliteUnavailable = true;
       }
     }
@@ -725,5 +832,6 @@ module.exports = {
   encodePeerPayload,
   fingerprintFor,
   readSessionMetadataBatch,
+  readSessionMetadataViaSqlJs,
   shouldRefreshForNativeTitle
 };

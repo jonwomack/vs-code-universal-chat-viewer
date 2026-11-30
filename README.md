@@ -51,7 +51,11 @@ Delegated (sub-agent) Copilot sessions appear as their own results, labelled
 **Delegated** with their parent agent task retained, and are searchable by
 their full or partial title without opening the parent chat. Selecting one
 opens its own transcript; **Continue as new chat** continues from that
-transcript, not from its parent.
+transcript, not from its parent. The title shown is the one VS Code itself
+displays, read from its native session databases — including on machines
+without the `sqlite3` command-line tool, where a bundled pure-JavaScript
+SQLite reader is used instead — while the stored task text stays searchable
+alongside it.
 
 Every result has a **Preview & actions** button, including when automatic native
 reopening is enabled and chat previews are otherwise disabled. In that preview,

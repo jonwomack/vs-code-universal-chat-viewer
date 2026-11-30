@@ -728,3 +728,63 @@ test("missing parent metadata and malformed sessions do not break delegated disc
   assert.equal(result.errors.length, 1);
   assert.match(result.errors[0], /invalid JSON/);
 });
+
+// A delegated session surfaces VS Code's native title (not the stored task
+// text) even when the sqlite3 CLI is missing, through the pure-JS reader:
+// the reported repro — the transcript's workspace.yaml name is the full
+// "Delegated triage..." task text, while VS Code displays
+// "PR #8 — Hamid feedback and Wednesday prep" from its native database.
+test("a delegated session surfaces its native title without the sqlite3 CLI", async (t) => {
+  let DatabaseSync;
+  try {
+    ({ DatabaseSync } = require("node:sqlite"));
+  } catch {
+    t.skip("node:sqlite is not available");
+    return;
+  }
+  const sessionId = "69a70cc3-6288-49d4-905a-d3fa00a504cb";
+  const backingId = "fff9957d-ba20-43bc-bf09-bfbcf0397590";
+  const peerUri = `ahp-chat://default/${Buffer.from(`copilotcli:/${backingId}`, "utf8").toString("base64")}`;
+  const productDir = fs.mkdtempSync(path.join(os.tmpdir(), "copilot-cli-native-wasm-"));
+  t.after(() => fs.rmSync(productDir, { recursive: true, force: true }));
+  const agentDir = path.join(productDir, "agentSessionData");
+  const buildDb = (dbPath, rows) => {
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec("CREATE TABLE session_metadata (key TEXT PRIMARY KEY, value TEXT)");
+      const insert = db.prepare("INSERT INTO session_metadata (key, value) VALUES (?, ?)");
+      for (const [key, value] of Object.entries(rows)) {
+        insert.run(key, value);
+      }
+    } finally {
+      db.close();
+    }
+  };
+  buildDb(path.join(agentDir, sessionId, "session.db"), { peerChatBacking: peerUri });
+  buildDb(path.join(agentDir, backingId, "session.db"), {
+    [`customChatTitle:${peerUri}`]: "PR #8 — Hamid feedback and Wednesday prep",
+    [`customChatTitleSource:${peerUri}`]: "auto"
+  });
+
+  const { directory, eventsPath } = delegatedSessionDirectory(t, { id: sessionId });
+  const session = await parseCopilotCliSession(
+    directory,
+    fs.statSync(eventsPath),
+    {
+      nativeTitleOptions: {
+        userDataRoots: [productDir],
+        spawnFn: () => {
+          throw new Error("spawn sqlite3 ENOENT");
+        }
+      }
+    }
+  );
+
+  assert.equal(session.title, "PR #8 — Hamid feedback and Wednesday prep");
+  assert.equal(session.nativeTitle, "PR #8 — Hamid feedback and Wednesday prep");
+  assert.equal(session.nativeTitleOrigin, "peerChatBacking:customChatTitle:default");
+  assert.equal(session.isDelegated, true);
+  assert.ok(session.searchableText.includes("hamid feedback"));
+  assert.ok(session.searchableText.includes("delegated triage"));
+});

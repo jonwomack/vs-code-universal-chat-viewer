@@ -340,6 +340,13 @@ async function parseCopilotCliSession(sessionDirectory, stats, options = {}) {
     responseCount: messages.filter((message) => message.response).length,
     searchableText: [
       title,
+      // The displayed title can be a native title that says nothing about
+      // the stored task text (e.g. "PR #8 — Hamid feedback..." over a
+      // "Delegated triage..." workspace.yaml name): keep the transcript
+      // rename and name searchable too, so the chat stays findable by
+      // either its real title or its task text.
+      metadata.name,
+      latestRenameTitle,
       workspaceName,
       "Copilot session history",
       ...(parentAgentTaskIds.length > 0 ? ["delegated", ...parentAgentTaskIds] : []),

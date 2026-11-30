@@ -11,8 +11,14 @@ const {
   decodePeerUri,
   encodePeerPayload,
   readSessionMetadataBatch,
+  readSessionMetadataViaSqlJs,
   shouldRefreshForNativeTitle
 } = require("../src/nativeChatTitles");
+
+// The title VS Code displays for the reported delegated session: its native
+// database holds it as a customChatTitle, while the transcript's own
+// workspace.yaml name is the full delegated task text.
+const REPRO_TITLE = "PR #8 — Hamid feedback and Wednesday prep";
 
 const ORIGINAL_ID = "22b3c5d1-6ae9-4d6b-96b1-841b1f78c359";
 const BACKING_ID = "fff9957d-ba20-43bc-bf09-bfbcf0397590";
@@ -411,4 +417,134 @@ test("reads real session.db fixtures through the sqlite3 CLI", { skip: false }, 
   fs.writeFileSync(corruptDb, "this is not a sqlite database");
   const corrupt = await readSessionMetadataBatch([corruptDb]);
   assert.equal(corrupt.get(corruptDb), undefined);
+});
+
+// Pure-JS reader tests: fixture databases are built with node:sqlite (the
+// test runner's Node, not the extension host), so the fixtures are
+// independent of the reader under test. Skipped where node:sqlite is
+// unavailable.
+
+function nodeSqlite() {
+  try {
+    return require("node:sqlite");
+  } catch {
+    return undefined;
+  }
+}
+
+function buildRealDb(dbPath, rows) {
+  const { DatabaseSync } = nodeSqlite();
+  const db = new DatabaseSync(dbPath);
+  try {
+    db.exec("CREATE TABLE session_metadata (key TEXT PRIMARY KEY, value TEXT)");
+    const insert = db.prepare("INSERT INTO session_metadata (key, value) VALUES (?, ?)");
+    for (const [key, value] of Object.entries(rows)) {
+      insert.run(key, value);
+    }
+  } finally {
+    db.close();
+  }
+}
+
+function peerChainFixture(t, title) {
+  const productDir = fs.mkdtempSync(path.join(os.tmpdir(), "native-titles-wasm-"));
+  t.after(() => fs.rmSync(productDir, { recursive: true, force: true }));
+  const agentDir = path.join(productDir, "agentSessionData");
+  const originalDb = path.join(agentDir, ORIGINAL_ID, "session.db");
+  const backingDb = path.join(agentDir, BACKING_ID, "session.db");
+  fs.mkdirSync(path.dirname(originalDb), { recursive: true });
+  fs.mkdirSync(path.dirname(backingDb), { recursive: true });
+  buildRealDb(originalDb, { peerChatBacking: peerUri(BACKING_ID) });
+  buildRealDb(backingDb, {
+    [`customChatTitle:${peerUri(BACKING_ID)}`]: title,
+    [`customChatTitleSource:${peerUri(BACKING_ID)}`]: "auto"
+  });
+  return { productDir, originalDb, backingDb };
+}
+
+test("reads real session.db fixtures through the pure-JS reader", async (t) => {
+  if (!nodeSqlite()) {
+    t.skip("node:sqlite is not available");
+    return;
+  }
+  const { originalDb, backingDb } = peerChainFixture(t, NATIVE_TITLE);
+  const corruptDb = path.join(path.dirname(originalDb), "..", "corrupt-session", "session.db");
+  fs.mkdirSync(path.dirname(corruptDb), { recursive: true });
+  fs.writeFileSync(corruptDb, "this is not a sqlite database");
+  const missingDb = path.join(path.dirname(originalDb), "missing-session", "session.db");
+
+  const batch = await readSessionMetadataViaSqlJs([originalDb, backingDb, corruptDb, missingDb]);
+  assert.equal(batch.get(originalDb).get("peerChatBacking"), peerUri(BACKING_ID));
+  assert.equal(batch.get(backingDb).get(`customChatTitle:${peerUri(BACKING_ID)}`), NATIVE_TITLE);
+  assert.equal(batch.get(corruptDb), undefined);
+  assert.equal(batch.get(missingDb), undefined);
+});
+
+test("resolves the reported native title when the sqlite3 CLI is missing", async (t) => {
+  if (!nodeSqlite()) {
+    t.skip("node:sqlite is not available");
+    return;
+  }
+  const { productDir } = peerChainFixture(t, REPRO_TITLE);
+  // Simulate Windows: no sqlite3 executable, so every CLI spawn fails.
+  const failingSpawn = () => {
+    throw new Error("spawn sqlite3 ENOENT");
+  };
+  const resolver = createNativeTitleResolver({
+    userDataRoots: [productDir],
+    spawnFn: failingSpawn
+  });
+
+  const resolved = await resolver.resolve(ORIGINAL_ID);
+  assert.equal(resolved.title, REPRO_TITLE);
+  assert.equal(resolved.source, "auto");
+  assert.equal(resolved.origin, "peerChatBacking:customChatTitle:default");
+});
+
+test("prefers the sqlite3 CLI and only falls back when it finds nothing", async () => {
+  const dbPath = "/nonexistent/session.db";
+  let cliCalls = 0;
+  let wasmCalls = 0;
+  const cliData = new Map([[dbPath, new Map([["customTitle", "CLI title"]])]]);
+  const wasmData = new Map([[dbPath, new Map([["customTitle", "WASM title"]])]]);
+  const resolver = createNativeTitleResolver({
+    userDataRoots: ["/nonexistent"],
+    cliReader: async (paths) => {
+      cliCalls += 1;
+      return new Map(paths.map((p) => [p, cliData.get(p)]));
+    },
+    wasmReader: async (paths) => {
+      wasmCalls += 1;
+      return new Map(paths.map((p) => [p, wasmData.get(p)]));
+    }
+  });
+
+  // The CLI finds the title: the fallback is never consulted.
+  const viaCli = await resolver.readBatch([dbPath]);
+  assert.equal(viaCli.get(dbPath).get("customTitle"), "CLI title");
+  assert.equal(wasmCalls, 0);
+
+  // The CLI finds nothing: the fallback supplies the title, and the next
+  // batch goes straight to the fallback without spawning the CLI again.
+  const emptyCli = createNativeTitleResolver({
+    userDataRoots: ["/nonexistent"],
+    cliReader: async () => {
+      cliCalls += 1;
+      return new Map();
+    },
+    wasmReader: async (paths) => {
+      wasmCalls += 1;
+      return new Map(paths.map((p) => [p, wasmData.get(p)]));
+    }
+  });
+  const cliCallsBefore = cliCalls;
+  const wasmCallsBefore = wasmCalls;
+  const viaWasm = await emptyCli.readBatch([dbPath]);
+  assert.equal(viaWasm.get(dbPath).get("customTitle"), "WASM title");
+  assert.equal(cliCalls, cliCallsBefore + 1);
+  assert.equal(wasmCalls, wasmCallsBefore + 1);
+  const viaWasmAgain = await emptyCli.readBatch([dbPath]);
+  assert.equal(viaWasmAgain.get(dbPath).get("customTitle"), "WASM title");
+  assert.equal(cliCalls, cliCallsBefore + 1, "CLI must not be retried once the fallback sticks");
+  assert.equal(wasmCalls, wasmCallsBefore + 2);
 });

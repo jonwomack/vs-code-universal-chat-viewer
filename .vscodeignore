@@ -3,6 +3,10 @@
 .gitignore
 .vscode/**
 node_modules/**
+# sql.js is a runtime dependency: the pure-JS SQLite reader needs its
+# loader and WebAssembly binary, so re-include exactly those two files.
+!node_modules/sql.js/dist/sql-wasm.js
+!node_modules/sql.js/dist/sql-wasm.wasm
 test/**
 *.vsix
 media/marketplace-icon.svg
